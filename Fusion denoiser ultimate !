@@ -1,0 +1,115 @@
+"""
+Ultimate Fusion Profile Denoiser v1.0
+A robust tool for cleaning noisy electron density (n_e) profiles from fusion diagnostics
+(e.g., Thomson scattering in tokamaks like DIII-D/JET).
+
+Features:
+- Hybrid Kalman + Gaussian Process Regression (GPR) denoising
+- Parabolic model fitting with reduced χ² validation
+- Basic anomaly detection on gradients
+- Full diagnostic plotting
+
+Copyright (c) 2026 Jack Mannion
+Licensed under the MIT License (see LICENSE file for details)
+"""
+
+import numpy as np
+from sklearn.gaussian_process import GaussianProcessRegressor as GPR
+from sklearn.gaussian_process.kernels import RBF, WhiteKernel
+from scipy.optimize import curve_fit
+import matplotlib.pyplot as plt
+
+def parabolic_model(rho, n0, alpha):
+    """Standard parabolic profile model: n_e = n0 * (1 - rho²)^alpha"""
+    return n0 * np.maximum(1 - rho**2, 0.0)**alpha
+
+def denoise_fusion_profile(rho, n_e_noisy, noise_estimate=1e18):
+    """
+    Denoise a fusion electron density profile.
+    
+    Parameters:
+    - rho: array of normalized radius (0 to ~1.2)
+    - n_e_noisy: noisy n_e values (m⁻³)
+    - noise_estimate: approximate measurement error for χ² (default 1e18 m⁻³)
+    
+    Returns:
+    - n_e_clean: denoised profile
+    - reduced_chi2: fit quality metric
+    - anomalies: boolean mask of detected edge anomalies
+    """
+    # Clip and normalize
+    n_e_noisy = np.clip(n_e_noisy, 0, None)
+    n_min, n_max = n_e_noisy.min(), n_e_noisy.max()
+    n_norm = (n_e_noisy - n_min) / (n_max - n_min + 1e-10)
+    
+    # Kalman smoothing
+    x = n_norm.copy()
+    P = np.ones_like(x)
+    Q, R = 1e-5, 0.1
+    for i in range(1, len(x)):
+        x[i] = x[i-1]
+        P[i] = P[i-1] + Q
+        K = P[i] / (P[i] + R)
+        x[i] = x[i-1] + K * (n_norm[i] - x[i-1])
+        P[i] = (1 - K) * P[i-1]
+    
+    # GPR denoising
+    kernel = RBF(length_scale=1.0, length_scale_bounds=(1e-2, 1e2)) + WhiteKernel(noise_level=1e-3)
+    gpr = GPR(kernel=kernel, n_restarts_optimizer=10)
+    gpr.fit(rho.reshape(-1, 1), x)
+    n_norm_clean = gpr.predict(rho.reshape(-1, 1))
+    
+    # Rescale
+    n_e_clean = n_norm_clean * (n_max - n_min) + n_min
+    
+    # Basic anomaly detection (sharp gradients = potential instabilities)
+    grad = np.gradient(n_e_clean)
+    threshold = np.percentile(np.abs(grad), 90)
+    anomalies = np.abs(grad) > threshold
+    
+    # Parabolic fit + χ² validation
+    try:
+        popt, _ = curve_fit(parabolic_model, rho, n_e_clean, p0=[n_e_clean.max(), 1.5])
+        n_e_fit = parabolic_model(rho, *popt)
+        chi2_val = np.sum((n_e_clean - n_e_fit)**2 / noise_estimate**2)
+        dof = len(rho) - len(popt)
+        reduced_chi2 = chi2_val / dof if dof > 0 else np.nan
+    except:
+        n_e_fit = n_e_clean
+        reduced_chi2 = np.nan
+    
+    # Diagnostic plot
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 12))
+    ax1.plot(rho, n_e_noisy, 'o', label='Noisy data', alpha=0.7)
+    ax1.plot(rho, n_e_clean, '-', label='Denoised', linewidth=2)
+    ax1.plot(rho, n_e_fit, '--', label=f'Fit (n0={popt[0]:.2e}, α={popt[1]:.2f})')
+    ax1.plot(rho[anomalies], n_e_clean[anomalies], 'r*', markersize=10, label='Anomalies')
+    ax1.set_ylabel('n_e (m⁻³)')
+    ax1.legend(); ax1.grid()
+    
+    ax2.plot(rho, n_e_noisy - n_e_clean, 'g-', label='Residuals')
+    ax2.axhline(0, color='k', linestyle='--')
+    ax2.set_ylabel('Residuals')
+    ax2.legend(); ax2.grid()
+    
+    ax3.plot(rho, n_e_clean - n_e_fit, 'm-', label='Fit Residuals')
+    ax3.axhline(0, color='k', linestyle='--')
+    ax3.set_xlabel('Normalized Radius ρ')
+    ax3.set_ylabel('Fit Residuals')
+    ax3.text(0.05, 0.95, f'Reduced χ² = {reduced_chi2:.2f}', transform=ax3.transAxes)
+    ax3.legend(); ax3.grid()
+    
+    plt.suptitle('Fusion Profile Denoiser Results')
+    plt.tight_layout()
+    plt.show()
+    
+    return n_e_clean, anomalies, reduced_chi2
+
+# Example usage with real-inspired data
+if __name__ == "__main__":
+    rho = np.linspace(0, 1.2, 50)
+    n_e_true = 1.2e20 * (1 - rho**2)**1.5
+    n_e_noisy = n_e_true + np.random.normal(0, 1e18, len(rho))  # Real-like noise
+    
+    clean, anomalies, chi2 = denoise_fusion_profile(rho, n_e_noisy)
+    print(f"Reduced χ²: {chi2:.2f} | Anomalies detected: {np.sum(anomalies)}")
